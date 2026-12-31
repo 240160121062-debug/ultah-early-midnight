@@ -1083,7 +1083,7 @@
 
     const btn = document.getElementById("music-toggle");
     document.getElementById("music-icon").textContent = "🔊";
-    document.getElementById("music-label").textContent = "Hopeless Vibe ON";
+    document.getElementById("music-label").textContent = "Sound ON";
     document.getElementById("music-eq").classList.remove("hidden");
     btn.classList.add("active-mode");
     btn.classList.remove("pulse-invite");
@@ -1118,8 +1118,8 @@
     }
 
     const btn = document.getElementById("music-toggle");
-    document.getElementById("music-icon").textContent = "🌙";
-    document.getElementById("music-label").textContent = "Putar Lagu Hopeless";
+    document.getElementById("music-icon").textContent = "🔈";
+    document.getElementById("music-label").textContent = "On Sound";
     document.getElementById("music-eq").classList.add("hidden");
     btn.classList.remove("active-mode");
   }
