@@ -373,7 +373,7 @@
       }
 
       if (!state.musicOn && !state.musicUserMuted) {
-        startMusic();
+        startMusic(false);
       }
 
       lockedAlert.classList.add("hidden");
@@ -436,7 +436,7 @@
     playMidnightChime();
     if (!state.musicOn && !state.musicUserMuted) {
       setTimeout(() => {
-        if (!state.musicOn && !state.musicUserMuted) startMusic();
+        if (!state.musicOn && !state.musicUserMuted) startMusic(false);
       }, 650);
     }
   }
@@ -912,16 +912,232 @@
   }
 
   /* ============================================================
-     LOUD, LUSH "HOPELESS" SLOWED + REVERB AUDIO ENGINE
-     - Uses `config.customAudioUrl` MP3 if provided
-     - Otherwise plays built-in lush A-Minor Slowed + Reverb
-       Night-Ride Rhodes Piano + Reverb Pad + Melancholic Lead!
+     AUDIO ENGINE: KHALID - HOPELESS (SLOWED + REVERB) + FALLBACK
+     1) Custom MP3 (`config.customAudioUrl`) if configured
+     2) Official YouTube IFrame Embed (`config.youtubeAudioIds`)
+        with `strict-origin-when-cross-origin` Referrer + auto backup
+        + gentle iOS Safari 1-tap helper if WebKit blocks auto-play
+     3) Offline / fallback lush Slowed+Reverb Rhodes synth (G-Bm-C-Am)
      ============================================================ */
   let audioCtx = null;
   let dryBus = null;
   let wetBus = null;
   let bgmTimer = null;
   let barIndex = 0;
+
+  const isHttpOrigin =
+    window.location.protocol === "http:" || window.location.protocol === "https:";
+  const ytAudioIds = Array.isArray(CFG.youtubeAudioIds) ? CFG.youtubeAudioIds : [];
+  let ytPlayer = null;
+  let ytReady = false;
+  let ytPlaying = false;
+  let ytFailedAll = false;
+  let ytTrackIdx = 0;
+  let ytPendingPlay = false;
+  let ytLastIntentUser = false;
+  let ytWatchdogTimer = null;
+  let ytApiFallbackTimer = null;
+
+  function setMusicButtonUI(isActive) {
+    const btn = document.getElementById("music-toggle");
+    const icon = document.getElementById("music-icon");
+    const label = document.getElementById("music-label");
+    const eq = document.getElementById("music-eq");
+    if (!btn || !icon || !label || !eq) return;
+
+    if (isActive) {
+      icon.textContent = "🔊";
+      label.textContent = "Sound ON";
+      eq.classList.remove("hidden");
+      btn.classList.add("active-mode");
+      btn.classList.remove("pulse-invite");
+    } else {
+      icon.textContent = "🔈";
+      label.textContent = "On Sound";
+      eq.classList.add("hidden");
+      btn.classList.remove("active-mode");
+    }
+  }
+
+  function showYtDrawer(show) {
+    const drawer = document.getElementById("yt-audio-drawer");
+    if (!drawer) return;
+    drawer.classList.toggle("is-prompting", Boolean(show));
+    drawer.setAttribute("aria-hidden", show ? "false" : "true");
+  }
+
+  function initYouTubeAudioHost() {
+    if (!isHttpOrigin || ytAudioIds.length === 0) {
+      ytFailedAll = true;
+      return;
+    }
+
+    const mount = document.getElementById("yt-player-mount");
+    if (!mount || document.getElementById("yt-bg-iframe")) return;
+
+    const firstId = ytAudioIds[0];
+    const iframe = document.createElement("iframe");
+    iframe.id = "yt-bg-iframe";
+    iframe.title = "Background Sound";
+    iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+    iframe.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture");
+    iframe.allowFullscreen = false;
+    iframe.src =
+      `https://www.youtube.com/embed/${firstId}` +
+      `?enablejsapi=1&playsinline=1&loop=1&playlist=${firstId}` +
+      `&rel=0&modestbranding=1&controls=1` +
+      `&origin=${encodeURIComponent(window.location.origin)}`;
+    mount.appendChild(iframe);
+
+    const createPlayer = () => {
+      if (ytPlayer || !window.YT || !window.YT.Player) return;
+      ytPlayer = new window.YT.Player("yt-bg-iframe", {
+        events: {
+          onReady: () => {
+            ytReady = true;
+            clearTimeout(ytApiFallbackTimer);
+            try {
+              ytPlayer.setVolume(100);
+            } catch (_) {}
+            if (ytPendingPlay && state.musicOn) {
+              ytPendingPlay = false;
+              playYouTubeWithWatchdog(ytLastIntentUser);
+            }
+          },
+          onStateChange: (ev) => {
+            const YTState = window.YT && window.YT.PlayerState ? window.YT.PlayerState : {};
+            if (ev.data === YTState.PLAYING || ev.data === 1) {
+              ytPlaying = true;
+              clearTimeout(ytWatchdogTimer);
+              clearTimeout(bgmTimer);
+              showYtDrawer(false);
+              state.musicOn = true;
+              state.musicUserMuted = false;
+              setMusicButtonUI(true);
+            } else if (ev.data === YTState.ENDED || ev.data === 0) {
+              if (state.musicOn) {
+                try {
+                  ytPlayer.seekTo(0, true);
+                  ytPlayer.playVideo();
+                } catch (_) {}
+              }
+            } else if (ev.data === YTState.PAUSED || ev.data === 2) {
+              ytPlaying = false;
+            }
+          },
+          onError: () => {
+            ytPlaying = false;
+            clearTimeout(ytWatchdogTimer);
+            ytTrackIdx += 1;
+            if (ytTrackIdx < ytAudioIds.length && ytPlayer) {
+              const nextId = ytAudioIds[ytTrackIdx];
+              try {
+                if (state.musicOn) {
+                  ytPlayer.loadVideoById(nextId);
+                  scheduleYtWatchdog(ytLastIntentUser);
+                } else {
+                  ytPlayer.cueVideoById(nextId);
+                }
+                return;
+              } catch (_) {}
+            }
+            // All YouTube candidates failed — seamlessly use built-in slowed+reverb synth
+            ytFailedAll = true;
+            showYtDrawer(false);
+            if (state.musicOn) {
+              startFallbackSynth();
+            }
+          },
+        },
+      });
+    };
+
+    if (window.YT && window.YT.Player) {
+      createPlayer();
+    } else {
+      const prevReady = window.onYouTubeIframeAPIReady;
+      window.onYouTubeIframeAPIReady = () => {
+        if (typeof prevReady === "function") prevReady();
+        createPlayer();
+      };
+      const tag = document.createElement("script");
+      tag.src = "https://www.youtube.com/iframe_api";
+      tag.async = true;
+      tag.onerror = () => {
+        ytFailedAll = true;
+        if (state.musicOn && !ytPlaying) startFallbackSynth();
+      };
+      document.head.appendChild(tag);
+    }
+
+    const closeBtn = document.getElementById("yt-drawer-close");
+    if (closeBtn) {
+      closeBtn.addEventListener("click", () => {
+        showYtDrawer(false);
+        if (state.musicOn && !ytPlaying) {
+          startFallbackSynth();
+        }
+      });
+    }
+  }
+
+  function scheduleYtWatchdog(isUserTap) {
+    clearTimeout(ytWatchdogTimer);
+    ytWatchdogTimer = setTimeout(() => {
+      if (!state.musicOn || ytPlaying || ytFailedAll) return;
+
+      let pState = -1;
+      try {
+        pState = ytPlayer && typeof ytPlayer.getPlayerState === "function"
+          ? ytPlayer.getPlayerState()
+          : -1;
+      } catch (_) {}
+
+      // If still buffering (3), wait a bit longer before showing the iOS 1-tap helper
+      if (pState === 3) {
+        ytWatchdogTimer = setTimeout(() => {
+          if (!state.musicOn || ytPlaying || ytFailedAll) return;
+          if (isUserTap) {
+            showYtDrawer(true);
+          } else {
+            state.musicOn = false;
+            setMusicButtonUI(false);
+          }
+        }, 2800);
+        return;
+      }
+
+      if (pState !== 1) {
+        if (isUserTap) {
+          // On iPhone Safari, cross-origin playVideo() may require 1 direct tap inside iframe
+          showYtDrawer(true);
+        } else {
+          // For auto-trigger (gift/candle), don't disturb UI with a popup
+          state.musicOn = false;
+          setMusicButtonUI(false);
+        }
+      }
+    }, 1800);
+  }
+
+  function playYouTubeWithWatchdog(isUserTap) {
+    try {
+      ytPlayer.unMute();
+      ytPlayer.setVolume(100);
+      ytPlayer.playVideo();
+      scheduleYtWatchdog(isUserTap);
+    } catch (_) {
+      if (isUserTap) showYtDrawer(true);
+      else startFallbackSynth();
+    }
+  }
+
+  function startFallbackSynth() {
+    clearTimeout(bgmTimer);
+    ensureAudioBus();
+    barIndex = 0;
+    scheduleNightBar();
+  }
 
   function createReverbImpulse(ctx, seconds = 2.6, decay = 2.4) {
     const rate = ctx.sampleRate;
@@ -974,43 +1190,42 @@
     return { ctx: audioCtx, dry: dryBus, wet: wetBus };
   }
 
-  // Dreamy Slowed + Reverb Night-Ride Progression (A Minor, ~64 BPM, 4 bars loop)
-  // Am9 -> Fmaj7 -> Cmaj7 -> Em7
+  // Fallback Dreamy Slowed + Reverb Progression in G Major (Gmaj7 -> Bm7 -> Cmaj7 -> Am9)
   const NIGHT_BARS = [
     {
-      bass: 110.0, // A2
-      chord: [220.0, 261.63, 329.63, 392.0, 493.88], // Am9
+      bass: 98.0, // G2
+      chord: [196.0, 246.94, 293.66, 369.99, 493.88], // Gmaj7
       melody: [
-        { beat: 0.0, freq: 659.25, dur: 1.5 }, // E5
-        { beat: 1.5, freq: 587.33, dur: 1.0 }, // D5
-        { beat: 2.5, freq: 523.25, dur: 1.4 }, // C5
+        { beat: 0.0, freq: 587.33, dur: 1.5 }, // D5
+        { beat: 1.5, freq: 493.88, dur: 1.1 }, // B4
+        { beat: 2.7, freq: 440.0, dur: 1.2 }, // A4
       ],
     },
     {
-      bass: 87.31, // F2
-      chord: [174.61, 220.0, 261.63, 329.63, 440.0], // Fmaj7
+      bass: 123.47, // B2
+      chord: [246.94, 293.66, 369.99, 440.0, 493.88], // Bm7
       melody: [
-        { beat: 0.0, freq: 493.88, dur: 1.3 }, // B4
-        { beat: 1.5, freq: 523.25, dur: 1.1 }, // C5
-        { beat: 2.75, freq: 440.0, dur: 1.2 }, // A4
-      ],
-    },
-    {
-      bass: 130.81, // C3
-      chord: [196.0, 261.63, 329.63, 392.0, 493.88], // Cmaj7
-      melody: [
-        { beat: 0.0, freq: 523.25, dur: 1.4 }, // C5
+        { beat: 0.0, freq: 587.33, dur: 1.4 }, // D5
         { beat: 1.5, freq: 659.25, dur: 1.1 }, // E5
         { beat: 2.75, freq: 587.33, dur: 1.2 }, // D5
       ],
     },
     {
-      bass: 98.0, // G2 / Em7 feel
-      chord: [164.81, 246.94, 293.66, 392.0, 493.88], // Em7
+      bass: 130.81, // C3
+      chord: [261.63, 329.63, 392.0, 493.88, 523.25], // Cmaj7
       melody: [
-        { beat: 0.0, freq: 493.88, dur: 1.6 }, // B4
-        { beat: 1.8, freq: 440.0, dur: 1.1 }, // A4
-        { beat: 3.0, freq: 392.0, dur: 1.0 }, // G4
+        { beat: 0.0, freq: 659.25, dur: 1.4 }, // E5
+        { beat: 1.5, freq: 587.33, dur: 1.1 }, // D5
+        { beat: 2.75, freq: 493.88, dur: 1.2 }, // B4
+      ],
+    },
+    {
+      bass: 110.0, // A2
+      chord: [220.0, 261.63, 329.63, 392.0, 493.88], // Am9
+      melody: [
+        { beat: 0.0, freq: 523.25, dur: 1.5 }, // C5
+        { beat: 1.7, freq: 493.88, dur: 1.1 }, // B4
+        { beat: 2.9, freq: 392.0, dur: 1.1 }, // G4
       ],
     },
   ];
@@ -1026,7 +1241,7 @@
     osc1.type = type;
     osc2.type = "sine";
     osc1.frequency.setValueAtTime(freq, startT);
-    osc2.frequency.setValueAtTime(freq * 1.003, startT); // subtle lush chorus detune
+    osc2.frequency.setValueAtTime(freq * 1.003, startT);
 
     filter.type = "lowpass";
     filter.frequency.setValueAtTime(1650, startT);
@@ -1050,23 +1265,20 @@
   }
 
   function scheduleNightBar() {
-    if (!state.musicOn) return;
+    if (!state.musicOn || ytPlaying) return;
 
     const { ctx } = ensureAudioBus();
     const bar = NIGHT_BARS[barIndex % NIGHT_BARS.length];
-    const beatSec = 0.92; // slow, dreamy ~65 BPM
+    const beatSec = 0.9; // dreamy slowed R&B feel
     const barSec = beatSec * 4;
     const now = ctx.currentTime + 0.04;
 
-    // 1) Deep warm bass anchor
     playRhodesTone(bar.bass, now, barSec * 0.95, 0.34, "sine", false);
 
-    // 2) Slow arpeggiated dreamy Rhodes chord
     bar.chord.forEach((freq, idx) => {
       playRhodesTone(freq, now + idx * 0.11, barSec * 0.92, 0.15, "triangle", true);
     });
 
-    // 3) Singing melancholic lead melody
     bar.melody.forEach((note) => {
       const t = now + note.beat * beatSec;
       playRhodesTone(note.freq, t, note.dur * beatSec, 0.32, "triangle", true);
@@ -1076,19 +1288,14 @@
     bgmTimer = setTimeout(scheduleNightBar, barSec * 1000);
   }
 
-  function startMusic() {
+  function startMusic(isUserTap = true) {
     if (state.musicOn) return;
     state.musicOn = true;
     state.musicUserMuted = false;
+    ytLastIntentUser = Boolean(isUserTap);
+    setMusicButtonUI(true);
 
-    const btn = document.getElementById("music-toggle");
-    document.getElementById("music-icon").textContent = "🔊";
-    document.getElementById("music-label").textContent = "Sound ON";
-    document.getElementById("music-eq").classList.remove("hidden");
-    btn.classList.add("active-mode");
-    btn.classList.remove("pulse-invite");
-
-    // If user configured a custom MP3 (e.g. assets/hopeless.mp3), play it first!
+    // 1) Custom MP3 priority if configured
     if (CFG.customAudioUrl && CFG.customAudioUrl.trim() !== "") {
       if (!state.customAudioEl) {
         state.customAudioEl = new Audio(CFG.customAudioUrl);
@@ -1096,37 +1303,62 @@
         state.customAudioEl.volume = 0.95;
       }
       state.customAudioEl.play().catch(() => {
-        // Fallback smoothly to built-in slowed+reverb synth if MP3 missing
-        barIndex = 0;
-        scheduleNightBar();
+        startFallbackSynth();
       });
       return;
     }
 
-    ensureAudioBus();
-    barIndex = 0;
-    scheduleNightBar();
+    // 2) Official YouTube Embed for Khalid - Hopeless (Slowed + Reverb)
+    if (isHttpOrigin && !ytFailedAll && ytAudioIds.length > 0) {
+      clearTimeout(bgmTimer);
+      if (ytPlayer && ytReady) {
+        playYouTubeWithWatchdog(isUserTap);
+      } else {
+        ytPendingPlay = true;
+        clearTimeout(ytApiFallbackTimer);
+        ytApiFallbackTimer = setTimeout(() => {
+          if (state.musicOn && !ytReady && !ytPlaying) {
+            if (isUserTap) {
+              showYtDrawer(true);
+            } else {
+              startFallbackSynth();
+            }
+          }
+        }, 3200);
+      }
+      return;
+    }
+
+    // 3) Offline / fallback built-in synth
+    startFallbackSynth();
   }
 
   function stopMusic() {
     state.musicOn = false;
     state.musicUserMuted = true;
+    ytPendingPlay = false;
+    ytPlaying = false;
     clearTimeout(bgmTimer);
+    clearTimeout(ytWatchdogTimer);
+    clearTimeout(ytApiFallbackTimer);
+    showYtDrawer(false);
 
     if (state.customAudioEl) {
       state.customAudioEl.pause();
     }
 
-    const btn = document.getElementById("music-toggle");
-    document.getElementById("music-icon").textContent = "🔈";
-    document.getElementById("music-label").textContent = "On Sound";
-    document.getElementById("music-eq").classList.add("hidden");
-    btn.classList.remove("active-mode");
+    if (ytPlayer && ytReady) {
+      try {
+        ytPlayer.pauseVideo();
+      } catch (_) {}
+    }
+
+    setMusicButtonUI(false);
   }
 
   function toggleMusic() {
     if (state.musicOn) stopMusic();
-    else startMusic();
+    else startMusic(true);
   }
 
   function playSoftPluck(freq = 523.25) {
@@ -1179,6 +1411,7 @@
     try { setupCelebrationInteraction(); } catch (_) {}
     try { setupGlowFlowerModal(); } catch (_) {}
     try { setupMemoriesFlower(); } catch (_) {}
+    try { initYouTubeAudioHost(); } catch (_) {}
 
     document.getElementById("btn-go-gift").addEventListener("click", () => {
       navigateTo("gift");
