@@ -18,10 +18,15 @@ window.BIRTHDAY_CONFIG = {
   birthMonth: 1,
   birthYear: 2007,
 
-  // Opsional: kalau kamu punya file MP3 lagu Hopeless sendiri,
-  // taruh file-nya di folder `assets/hopeless.mp3` lalu ubah ke:
-  // customAudioUrl: "assets/hopeless.mp3",
-  // Kalau kosong (""), otomatis pakai lagu Slowed+Reverb bawaan yang lantang!
+  // Lagu utama: Khalid - Hopeless (Slowed + Reverb) via official YouTube embed
+  // Otomatis pindah ke cadangan kalau ada kendala, atau ke instrumen bawaan saat offline
+  youtubeAudioIds: [
+    "yIz-YNRyNeE", // Khalid - Hopeless [slowed + reverb + delay]
+    "XUkiF-4tBmE", // Khalid - Hopeless [slowed + reverb]
+    "9hgZfwZYt40", // Khalid - Hopeless (Official Audio)
+  ],
+
+  // Opsional: kalau punya file MP3 lokal sendiri (prioritas tertinggi jika diisi)
   customAudioUrl: "",
 
   // Sakelar Preview Hari H di dalam menu Birthday & Gift
